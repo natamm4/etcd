@@ -27,7 +27,8 @@ import (
 // helper must treat the unreachable endpoint as "I'm the only member, start
 // etcd" and return promptly. Before the fix, clientv3.New no longer connects
 // eagerly, so getClient() succeeded and the member-list loop blocked forever on
-// an unreachable endpoint. Run() must return (nil) well within the deadline.
+// an unreachable endpoint. Run() must return (nil) within the short readiness
+// budget.
 func Test_Run_startsAsMemberWhenEndpointUnreachableWithDataDir(t *testing.T) {
 	// A closed port: listen to reserve it, then release so nothing answers.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -72,13 +73,22 @@ func Test_Run_startsAsMemberWhenEndpointUnreachableWithDataDir(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- o.Run() }()
 
+	// The SNO path must fail the short readiness probe (~connectTimeout, 2s) and
+	// fall back immediately -- it must never wait on the overall discovery budget.
+	// The bound is a fixed absolute value, deliberately NOT derived from
+	// connectTimeout: it stays put so any inflation of the readiness wait toward
+	// ~10s trips it, whether the cause is a longer connectTimeout, extra waiting in
+	// the readiness logic, or the original deadline-less hang. It still leaves
+	// generous slack over the real ~2s to avoid flakes. This is an upper-bound
+	// watchdog, not an exact-timing assertion.
+	const readinessWatchdog = 6 * time.Second
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("Run() returned an error, want nil (start as member): %v", err)
 		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("Run() did not return within 30s: the SNO hang is still present")
+	case <-time.After(readinessWatchdog):
+		t.Fatalf("Run() did not return within %s: the SNO readiness budget is not being honored (hang or inflated readiness wait)", readinessWatchdog)
 	}
 }
 
